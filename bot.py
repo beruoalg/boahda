@@ -6,6 +6,10 @@ FIX -1021 (v23.9.1):
   tiap TIME_SYNC_INTERVAL detik, dan otomatis sync + retry kalau muncul error -1021
   ("Timestamp for this request was 1000ms ahead of the server's time").
 
+TRAILING BERTAHAP (v23.9.2):
+- Trailing stop sekarang 2 tahap (diatur lewat TRAIL_STEPS): harga capai 60% jarak ke TP -> SL naik ke +30%,
+  capai 90% -> SL naik ke +50%. Exit di SL yang sudah digeser tetap dicatat sebagai TRAIL_SL.
+
 UPDATES v23.9:
 - PAPER WARM-UP CUMA 1 TRADE: setelah 1 paper trade selesai, baik PROFIT maupun LOSS, fase paper
   langsung selesai dan entry berikutnya REAL.
@@ -233,10 +237,15 @@ COIN_COOLDOWN_SEC = 900    # 15 menit cooldown setelah exit per koin
 MAX_LOSS_HOLD_SECONDS = 3600   # 1 jam
 
 # ── TRAILING STOP (v23.8) ──────────────────────────────────────────────────
-# Saat harga mencapai TRAIL_TRIGGER_PCT dari jarak entry -> TP, SL dipindah ke TRAIL_LOCK_PCT
-# dari jarak entry -> TP (profit terkunci). Sekali geser per posisi.
-TRAIL_TRIGGER_PCT = 0.60   # trigger di 60% jarak ke TP
-TRAIL_LOCK_PCT    = 0.30   # SL baru di 30% jarak ke TP
+# v23.9.2: TRAILING BERTAHAP. Daftar (trigger, lock) dalam fraksi jarak entry -> TP.
+# Saat harga mencapai trigger, SL dipindah ke titik lock (profit terkunci). Tiap tahap hanya sekali per posisi.
+#   60% TP -> SL ke +30% | 90% TP -> SL ke +50%
+# Mau tambah/hapus tahap? Cukup edit daftar ini (urutkan dari trigger terkecil, lock harus makin besar).
+TRAIL_STEPS = [
+    (0.60, 0.30),
+    (0.90, 0.50),
+]
+TRAIL_STR = " | ".join(f"{t*100:.0f}%->{l*100:.0f}%" for t, l in TRAIL_STEPS)
 
 def tp_sl_usdt(margin: float = None) -> Tuple[float, float]:
     """Return (TP_USDT, SL_USDT) per trade berdasarkan margin (default ORDER_USDT)."""
@@ -1149,6 +1158,7 @@ def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, exec
         "entry_fee": None,
         "loss_since": None,
         "trailed": False,       # v23.8: True setelah trailing stop aktif
+        "trail_stage": 0,       # v23.9.2: jumlah tahap trailing yang sudah aktif
         "paper": True,
     }
 
@@ -1336,6 +1346,7 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         "entry_fee": entry_fill["fee"] if entry_fill else None,
         "loss_since": None,   # v23.4: timestamp mulai minus terus-menerus (None = sedang tidak minus)
         "trailed": False,     # v23.8: True setelah trailing stop aktif
+        "trail_stage": 0,     # v23.9.2: jumlah tahap trailing yang sudah aktif
     }
 
     with _lock:
@@ -1543,14 +1554,19 @@ def monitor_positions():
             if px >= sl_px: live_close(sym, sl_reason, sl_px); continue
 
         # ── TRAILING STOP (v23.8): sekali saja, saat harga sampai 60% jarak ke TP ──
-        if not pos.get("trailed"):
+        # v23.9.2: BERTAHAP (lihat TRAIL_STEPS). Tiap tahap aktif sekali; kalau harga loncat melewati
+        # beberapa tahap sekaligus, SL langsung ke tahap tertinggi yang tercapai.
+        if pos.get("trail_stage", 0) < len(TRAIL_STEPS):
             dist = tp_px - entry   # positif untuk LONG, negatif untuk SHORT
-            trigger_px = entry + TRAIL_TRIGGER_PCT * dist
-            reached = (px >= trigger_px) if side == "LONG" else (px <= trigger_px)
-            if reached:
-                pos["sl_price"] = entry + TRAIL_LOCK_PCT * dist
+            for idx, (trig_pct, lock_pct) in enumerate(TRAIL_STEPS):
+                if idx < pos.get("trail_stage", 0): continue
+                trigger_px = entry + trig_pct * dist
+                reached = (px >= trigger_px) if side == "LONG" else (px <= trigger_px)
+                if not reached: break
+                pos["sl_price"] = entry + lock_pct * dist
+                pos["trail_stage"] = idx + 1
                 pos["trailed"] = True
-                print(f"  🔒 [TRAILING] {sym} {side} capai {TRAIL_TRIGGER_PCT*100:.0f}% TP — SL dipindah ke {pos['sl_price']:.6g} (kunci {TRAIL_LOCK_PCT*100:.0f}% jarak profit)")
+                print(f"  🔒 [TRAILING] {sym} {side} capai {trig_pct*100:.0f}% TP — SL dipindah ke {pos['sl_price']:.6g} (kunci {lock_pct*100:.0f}% jarak profit) [tahap {idx + 1}/{len(TRAIL_STEPS)}]")
 
         # ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────
         in_loss = (px < entry) if side == "LONG" else (px > entry)
@@ -1678,7 +1694,7 @@ def print_full():
     print(f"\n  {'─'*72}")
     print(f"    🔔 INSTITUTIONAL SCALPING DASHBOARD ({acc_mode} | MODE: {mode_str}{forced_str}){failed_str} [{now_wita}]")
     print(f"    🎯 {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']}")
-    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m | Trail:{TRAIL_TRIGGER_PCT*100:.0f}%→{TRAIL_LOCK_PCT*100:.0f}%")
+    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m | Trail:{TRAIL_STR}")
     print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U | ATL PnL (Minus Terbesar):{_stats['atl_pnl']:+.5f}U")
     print(f"    🏆 Best Win:{_stats['best']:+.5f}U | 💥 Worst Loss:{_stats['worst']:+.5f}U")
     print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | TrailSL:{_stats['trail_exit']} | LossTimeout:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
@@ -1842,7 +1858,7 @@ def run_bot():
     print(f"║  5. Margin=${ORDER_USDT:.2f} | TP=+${tp_u:.2f} | SL=-${sl_u:.2f} per trade               ║")
     print(f"║  6. Loss Time Limit: cut kalau minus terus {MAX_LOSS_HOLD_SECONDS/60:.0f} menit (reset jika profit) ║")
     print(f"║  7. Paper Warm-Up: {'AKTIF (1 paper trade, lalu langsung real)' if PAPER_START_ENABLED else 'NONAKTIF (langsung real)':<46} ║")
-    line8 = f"  8. Trailing Stop: {TRAIL_TRIGGER_PCT*100:.0f}% TP -> SL naik ke {TRAIL_LOCK_PCT*100:.0f}% (kunci profit)"
+    line8 = f"  8. Trailing Bertahap: {TRAIL_STR} (kunci profit)"
     print(f"║{line8:<68}║")
     line9 = f"  9. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu paper lagi"
     print(f"║{line9:<68}║")
