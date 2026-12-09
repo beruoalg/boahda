@@ -1,6 +1,11 @@
 """
 Bot Scalping v23.9 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
+FIX (v23.9 timefix):
+- FIX ERROR -1021 "Timestamp for this request was 1000ms ahead of the server's time":
+  jam bot disinkronkan dengan jam server Binance lewat client.timestamp_offset
+  (sync_server_time() dipanggil saat start + t_time_sync() mengulang tiap 60 detik).
+
 UPDATES v23.9:
 - PAPER WARM-UP CUMA 1 TRADE: setelah 1 paper trade selesai, baik PROFIT maupun LOSS, fase paper
   langsung selesai dan entry berikutnya REAL.
@@ -131,6 +136,22 @@ def _create_twm():
         return ThreadedWebsocketManager(**kwargs)
 
 twm = _create_twm()
+
+# ── SINKRONISASI JAM DENGAN SERVER BINANCE (fix error -1021) ───────────────
+def sync_server_time():
+    """Samakan jam bot dengan jam server Binance (fix error -1021)."""
+    try:
+        t0 = int(time.time() * 1000)
+        server = client.futures_time()["serverTime"]
+        t1 = int(time.time() * 1000)
+        client.timestamp_offset = server - (t0 + t1) // 2
+    except Exception as e:
+        print(f"  ⚠️ [TIME SYNC] Gagal sinkron jam: {type(e).__name__}: {e}")
+
+def t_time_sync():
+    while True:
+        time.sleep(60)
+        sync_server_time()
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  CONFIGURATION & INSTITUTIONAL PARAMETERS
@@ -1799,6 +1820,8 @@ def run_bot():
     line9 = f"  9. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu paper lagi"
     print(f"║{line9:<68}║")
     print("╚════════════════════════════════════════════════════════════════════╝")
+
+    sync_server_time()   # fix -1021: samakan jam bot dengan server Binance sebelum request pertama
     
     try:
         info = _rest_call("startup_exchange_info", client.futures_exchange_info, retries=0)
@@ -1831,6 +1854,7 @@ def run_bot():
     threading.Thread(target=t_slot_filler, args=(syms,), daemon=True).start()
     threading.Thread(target=t_rescan, args=(syms,), daemon=True).start()
     threading.Thread(target=t_macro, daemon=True).start()
+    threading.Thread(target=t_time_sync, daemon=True).start()   # fix -1021: sinkron ulang jam tiap 60 detik
 
     _rescan_q.put(1)
     
