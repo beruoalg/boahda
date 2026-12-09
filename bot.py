@@ -1,10 +1,10 @@
 """
 Bot Scalping v23.9 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
-FIX (v23.9 timefix):
-- FIX ERROR -1021 "Timestamp for this request was 1000ms ahead of the server's time":
-  jam bot disinkronkan dengan jam server Binance lewat client.timestamp_offset
-  (sync_server_time() dipanggil saat start + t_time_sync() mengulang tiap 60 detik).
+FIX -1021 (v23.9.1):
+- SINKRONISASI WAKTU dengan server Binance (client.timestamp_offset): sync saat start, sync ulang
+  tiap TIME_SYNC_INTERVAL detik, dan otomatis sync + retry kalau muncul error -1021
+  ("Timestamp for this request was 1000ms ahead of the server's time").
 
 UPDATES v23.9:
 - PAPER WARM-UP CUMA 1 TRADE: setelah 1 paper trade selesai, baik PROFIT maupun LOSS, fase paper
@@ -137,21 +137,40 @@ def _create_twm():
 
 twm = _create_twm()
 
-# ── SINKRONISASI JAM DENGAN SERVER BINANCE (fix error -1021) ───────────────
-def sync_server_time():
-    """Samakan jam bot dengan jam server Binance (fix error -1021)."""
-    try:
-        t0 = int(time.time() * 1000)
-        server = client.futures_time()["serverTime"]
-        t1 = int(time.time() * 1000)
-        client.timestamp_offset = server - (t0 + t1) // 2
-    except Exception as e:
-        print(f"  ⚠️ [TIME SYNC] Gagal sinkron jam: {type(e).__name__}: {e}")
+# ═══════════════════════════════════════════════════════════════════════════
+#  FIX -1021: SINKRONISASI WAKTU DENGAN SERVER BINANCE
+# ═══════════════════════════════════════════════════════════════════════════
+TIME_SYNC_INTERVAL = 60.0   # detik, sinkron ulang berkala
+_time_sync_lock = threading.Lock()
+_last_time_sync = 0.0
+
+def sync_server_time(verbose: bool = False) -> Optional[int]:
+    """Hitung selisih jam lokal vs server Binance Futures, lalu pasang ke client.timestamp_offset
+    supaya timestamp setiap request signed sesuai waktu server Binance."""
+    global _last_time_sync
+    with _time_sync_lock:
+        try:
+            t0 = time.time()
+            srv_ms = int(client.futures_time()["serverTime"])
+            t1 = time.time()
+            local_mid_ms = ((t0 + t1) / 2.0) * 1000.0      # kompensasi latency (titik tengah request)
+            offset = int(srv_ms - local_mid_ms)
+            client.timestamp_offset = offset
+            _last_time_sync = time.time()
+            if verbose:
+                print(f"  🕒 [TIME SYNC] Offset jam vs Binance: {offset:+d} ms (latency {(t1 - t0) * 1000:.0f} ms)")
+            return offset
+        except Exception as e:
+            print(f"  ⚠️ [TIME SYNC] Gagal sinkron waktu: {type(e).__name__}: {e}")
+            return None
 
 def t_time_sync():
     while True:
-        time.sleep(60)
-        sync_server_time()
+        time.sleep(TIME_SYNC_INTERVAL)
+        try:
+            sync_server_time()
+        except Exception:
+            pass
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  CONFIGURATION & INSTITUTIONAL PARAMETERS
@@ -856,6 +875,14 @@ def _rest_call(tag, fn, *args, retries=1, **kwargs):
             last_exc = e
             msg = str(e).upper()
             now = time.time()
+
+            # FIX -1021: jam lokal melenceng dari server Binance -> sinkron ulang lalu coba lagi
+            if "-1021" in msg or "TIMESTAMP FOR THIS REQUEST" in msg:
+                _api_fail(f"{tag}_1021")
+                sync_server_time(verbose=True)
+                if attempt < retries:
+                    continue
+                break
 
             if "403" in msg or "REQUEST BLOCKED" in msg:
                 _rest_block_until = max(_rest_block_until, now + REST_403_COOLDOWN)
@@ -1820,9 +1847,10 @@ def run_bot():
     line9 = f"  9. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu paper lagi"
     print(f"║{line9:<68}║")
     print("╚════════════════════════════════════════════════════════════════════╝")
-
-    sync_server_time()   # fix -1021: samakan jam bot dengan server Binance sebelum request pertama
     
+    # FIX -1021: sinkronkan jam dulu sebelum request signed apa pun
+    sync_server_time(verbose=True)
+
     try:
         info = _rest_call("startup_exchange_info", client.futures_exchange_info, retries=0)
         valid = {s["symbol"] for s in info["symbols"] if s["status"] == "TRADING"}
@@ -1854,7 +1882,7 @@ def run_bot():
     threading.Thread(target=t_slot_filler, args=(syms,), daemon=True).start()
     threading.Thread(target=t_rescan, args=(syms,), daemon=True).start()
     threading.Thread(target=t_macro, daemon=True).start()
-    threading.Thread(target=t_time_sync, daemon=True).start()   # fix -1021: sinkron ulang jam tiap 60 detik
+    threading.Thread(target=t_time_sync, daemon=True).start()   # FIX -1021
 
     _rescan_q.put(1)
     
