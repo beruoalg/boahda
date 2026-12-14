@@ -1,10 +1,6 @@
 """
 Bot Scalping v23.9 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
-HAPUS LOSS TIME LIMIT (v23.9.3):
-- LOSS_TIMEOUT (MAX_LOSS_HOLD_SECONDS) dihapus total. Posisi minus sekarang dibiarkan jalan
-  sampai TP / SL / TRAIL_SL, tidak ada cut berbasis waktu lagi.
-
 FIX -1021 (v23.9.1):
 - SINKRONISASI WAKTU dengan server Binance (client.timestamp_offset): sync saat start, sync ulang
   tiap TIME_SYNC_INTERVAL detik, dan otomatis sync + retry kalau muncul error -1021
@@ -234,6 +230,11 @@ FEE_RATE          = 0.0004   # taker fee per sisi (0.04%) — dipakai untuk komp
 FEE_COMPENSATION  = True     # True = PnL NET (setelah fee) yang kena target TP/SL | False = PnL GROSS
 
 COIN_COOLDOWN_SEC = 900    # 15 menit cooldown setelah exit per koin
+
+# ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────────────────
+# Kalau posisi minus TERUS-MENERUS selama durasi ini -> langsung cut (reason: LOSS_TIMEOUT).
+# Kalau posisi sempat kembali profit, timer minus di-reset dan mulai hitung lagi dari 0 saat minus lagi.
+MAX_LOSS_HOLD_SECONDS = 14400   
 
 # ── TRAILING STOP (v23.8) ──────────────────────────────────────────────────
 # v23.9.2: TRAILING BERTAHAP. Daftar (trigger, lock) dalam fraksi jarak entry -> TP.
@@ -798,7 +799,7 @@ _ks    = {"active": False, "reason": "", "resume": 0, "consec": 0, "daily": 0.0,
 _stats = {
     "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0, "best": 0.0, "worst": 0.0, "ath_pnl": 0.0,
     "atl_pnl": 0.0,   # v23.7: total minus terbesar (titik terendah PnL kumulatif)
-    "hard_sl": 0, "tp_exit": 0, "trail_exit": 0, "regime_block": 0,
+    "hard_sl": 0, "tp_exit": 0, "time_limit_exit": 0, "trail_exit": 0, "regime_block": 0,
     "wall_veto": 0, "btc_breaker_veto": 0, "spoof_veto": 0, "absorb_entries": 0,
     "low_vol_veto": 0, "same_side_veto": 0,
     "hist": deque(maxlen=200), "start": time.time(),
@@ -1155,6 +1156,7 @@ def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, exec
         "mode": "PAPER",
         "order_id": None,
         "entry_fee": None,
+        "loss_since": None,
         "trailed": False,       # v23.8: True setelah trailing stop aktif
         "trail_stage": 0,       # v23.9.2: jumlah tahap trailing yang sudah aktif
         "paper": True,
@@ -1342,6 +1344,7 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         "mode": entry_mode,
         "order_id": order_res.get("orderId"),
         "entry_fee": entry_fill["fee"] if entry_fill else None,
+        "loss_since": None,   # v23.4: timestamp mulai minus terus-menerus (None = sedang tidak minus)
         "trailed": False,     # v23.8: True setelah trailing stop aktif
         "trail_stage": 0,     # v23.9.2: jumlah tahap trailing yang sudah aktif
     }
@@ -1508,6 +1511,7 @@ def live_close(sym, reason, price=None):
 
     if reason == "SL": _stats["hard_sl"] += 1
     elif reason == "TP": _stats["tp_exit"] += 1
+    elif reason == "LOSS_TIMEOUT": _stats["time_limit_exit"] += 1
     elif reason == "TRAIL_SL": _stats["trail_exit"] += 1
 
     trade_log.append({
@@ -1526,9 +1530,11 @@ def live_close(sym, reason, price=None):
     print_inline()
 
 def monitor_positions():
-    # v23.9.3: hanya TP / SL / TRAILING STOP. LOSS TIME LIMIT sudah dihapus.
-    # v23.8: + TRAILING STOP. Saat harga mencapai trigger dari jarak entry -> TP,
-    # SL dipindah ke titik lock (lihat TRAIL_STEPS). PROFIT TIME LIMIT dihapus.
+    # v23.4: TP / SL + LOSS TIME LIMIT.
+    # Loss time limit: kalau posisi minus terus-menerus >= MAX_LOSS_HOLD_SECONDS -> cut.
+    # Kalau posisi kembali profit, timer minus di-reset.
+    # v23.8: + TRAILING STOP (sekali geser). Saat harga mencapai TRAIL_TRIGGER_PCT dari jarak entry -> TP,
+    # SL dipindah ke TRAIL_LOCK_PCT dari jarak entry -> TP. PROFIT TIME LIMIT dihapus.
     for sym in list(live_positions.keys()):
         pos = live_positions.get(sym)
         if pos is None or pos.get("_r") or pos.get("_closing"): continue
@@ -1561,6 +1567,19 @@ def monitor_positions():
                 pos["trail_stage"] = idx + 1
                 pos["trailed"] = True
                 print(f"  🔒 [TRAILING] {sym} {side} capai {trig_pct*100:.0f}% TP — SL dipindah ke {pos['sl_price']:.6g} (kunci {lock_pct*100:.0f}% jarak profit) [tahap {idx + 1}/{len(TRAIL_STEPS)}]")
+
+        # ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────
+        in_loss = (px < entry) if side == "LONG" else (px > entry)
+        now = time.time()
+
+        if in_loss:
+            if pos.get("loss_since") is None:
+                pos["loss_since"] = now          # mulai hitung durasi minus
+            elif now - pos["loss_since"] >= MAX_LOSS_HOLD_SECONDS:
+                live_close(sym, "LOSS_TIMEOUT", px)
+                continue
+        else:
+            pos["loss_since"] = None             # kembali profit -> timer minus di-reset
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  SCANNER THREAD & STRICT FILTERS
@@ -1659,7 +1678,7 @@ def print_inline():
     failed_str = f"| SameSideLock:{_last_failed_execution_side}" if _last_failed_execution_side else ""
     acc_mode = "DEMO TESTNET" if USE_DEMO_ACCOUNT else "REAL MAINNET"
     print(f"        ┌ [API ENGINE v23.9 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
-    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} TrailSL:{_stats['trail_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
+    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} TrailSL:{_stats['trail_exit']} LossTO:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
 
 def print_full():
     n = _stats["wins"] + _stats["losses"]
@@ -1675,10 +1694,10 @@ def print_full():
     print(f"\n  {'─'*72}")
     print(f"    🔔 INSTITUTIONAL SCALPING DASHBOARD ({acc_mode} | MODE: {mode_str}{forced_str}){failed_str} [{now_wita}]")
     print(f"    🎯 {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']}")
-    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | Trail:{TRAIL_STR}")
+    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m | Trail:{TRAIL_STR}")
     print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U | ATL PnL (Minus Terbesar):{_stats['atl_pnl']:+.5f}U")
     print(f"    🏆 Best Win:{_stats['best']:+.5f}U | 💥 Worst Loss:{_stats['worst']:+.5f}U")
-    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | TrailSL:{_stats['trail_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
+    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | TrailSL:{_stats['trail_exit']} | LossTimeout:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
 
     if trade_log:
         print(f"    {'─'*68}\n    📋 Last 5 Trades (Makassar / WITA Timezone):")
@@ -1837,11 +1856,12 @@ def run_bot():
     print("║  3. Inverted Lock Engine (SHORT loss -> LONG, LONG loss -> SHORT)  ║")
     print(f"║  4. Target Mingguan = ${weekly_target_usdt():.2f} (margin ${ORDER_USDT:.2f}) | Reset Senin WITA     ║")
     print(f"║  5. Margin=${ORDER_USDT:.2f} | TP=+${tp_u:.2f} | SL=-${sl_u:.2f} per trade               ║")
-    print(f"║  6. Paper Warm-Up: {'AKTIF (1 paper trade, lalu langsung real)' if PAPER_START_ENABLED else 'NONAKTIF (langsung real)':<46} ║")
-    line7 = f"  7. Trailing Bertahap: {TRAIL_STR} (kunci profit)"
-    print(f"║{line7:<68}║")
-    line8 = f"  8. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu paper lagi"
+    print(f"║  6. Loss Time Limit: cut kalau minus terus {MAX_LOSS_HOLD_SECONDS/60:.0f} menit (reset jika profit) ║")
+    print(f"║  7. Paper Warm-Up: {'AKTIF (1 paper trade, lalu langsung real)' if PAPER_START_ENABLED else 'NONAKTIF (langsung real)':<46} ║")
+    line8 = f"  8. Trailing Bertahap: {TRAIL_STR} (kunci profit)"
     print(f"║{line8:<68}║")
+    line9 = f"  9. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu paper lagi"
+    print(f"║{line9:<68}║")
     print("╚════════════════════════════════════════════════════════════════════╝")
     
     # FIX -1021: sinkronkan jam dulu sebelum request signed apa pun
