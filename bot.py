@@ -6,9 +6,14 @@ FIX -1021 (v23.9.1):
   tiap TIME_SYNC_INTERVAL detik, dan otomatis sync + retry kalau muncul error -1021
   ("Timestamp for this request was 1000ms ahead of the server's time").
 
+FIX WEBSOCKET PUTUS (v23.9.3):
+- Error "Read loop has been closed, please reset the websocket connection..." sekarang ditangani WATCHDOG:
+  kalau ada pesan error dari websocket ATAU tidak ada pesan masuk > WS_STALE_SEC detik, semua socket
+  di-restart otomatis (twm baru) dan kline di-bootstrap ulang supaya tidak ada candle yang bolong.
+
 TRAILING BERTAHAP (v23.9.2):
-- Trailing stop sekarang 2 tahap (diatur lewat TRAIL_STEPS): harga capai 60% jarak ke TP -> SL naik ke +30%,
-  capai 90% -> SL naik ke +50%. Exit di SL yang sudah digeser tetap dicatat sebagai TRAIL_SL.
+- Trailing stop sekarang 3 tahap (diatur lewat TRAIL_STEPS): harga capai 35% jarak ke TP -> SL naik ke +15%,
+  capai 60% -> SL naik ke +30%, capai 90% -> SL naik ke +50%. Exit di SL yang sudah digeser tetap dicatat sebagai TRAIL_SL.
 
 UPDATES v23.9:
 - PAPER WARM-UP CUMA 1 TRADE: setelah 1 paper trade selesai, baik PROFIT maupun LOSS, fase paper
@@ -234,14 +239,15 @@ COIN_COOLDOWN_SEC = 900    # 15 menit cooldown setelah exit per koin
 # ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────────────────
 # Kalau posisi minus TERUS-MENERUS selama durasi ini -> langsung cut (reason: LOSS_TIMEOUT).
 # Kalau posisi sempat kembali profit, timer minus di-reset dan mulai hitung lagi dari 0 saat minus lagi.
-MAX_LOSS_HOLD_SECONDS = 14400   
+MAX_LOSS_HOLD_SECONDS = 14400   # 4 jam
 
 # ── TRAILING STOP (v23.8) ──────────────────────────────────────────────────
 # v23.9.2: TRAILING BERTAHAP. Daftar (trigger, lock) dalam fraksi jarak entry -> TP.
 # Saat harga mencapai trigger, SL dipindah ke titik lock (profit terkunci). Tiap tahap hanya sekali per posisi.
-#   60% TP -> SL ke +30% | 90% TP -> SL ke +50%
+#   35% TP -> SL ke +15% | 60% TP -> SL ke +30% | 90% TP -> SL ke +50%
 # Mau tambah/hapus tahap? Cukup edit daftar ini (urutkan dari trigger terkecil, lock harus makin besar).
 TRAIL_STEPS = [
+    (0.35, 0.15),
     (0.60, 0.30),
     (0.90, 0.50),
 ]
@@ -1845,6 +1851,101 @@ def handle_depth_multiplex(msg):
     except Exception as e:
         _log_err(f"handle_depth_multiplex", e)
 
+# ═══════════════════════════════════════════════════════════════════════════
+#  FIX WEBSOCKET PUTUS: GUARD + AUTO-RESTART (WATCHDOG)
+# ═══════════════════════════════════════════════════════════════════════════
+WS_WATCHDOG_INTERVAL = 5.0    # detik, seberapa sering watchdog mengecek
+WS_RESTART_COOLDOWN  = 30.0   # detik, jeda minimum antar restart
+WS_IGNORE_ERR_AFTER_RESTART = 10.0   # abaikan error "sisa" dari socket lama tepat setelah restart
+_ws_error_flag   = False
+_ws_restart_lock = threading.Lock()
+_ws_last_restart = 0.0
+
+def _ws_guard(cb):
+    """Bungkus callback websocket: kalau yang datang pesan error (mis. 'Read loop has been closed'),
+    tandai supaya watchdog restart socket. Pesan normal diteruskan ke handler asli."""
+    def _wrapped(msg):
+        global _ws_error_flag
+        try:
+            if isinstance(msg, dict) and msg.get("e") == "error":
+                if time.time() - _ws_last_restart >= WS_IGNORE_ERR_AFTER_RESTART:
+                    _ws_error_flag = True
+                    _log_err("ws_error", RuntimeError(str(msg.get("m", "websocket error"))), cooldown=30)
+                return
+        except Exception:
+            pass
+        cb(msg)
+    return _wrapped
+
+import logging
+
+class _WSLogWatcher(logging.Handler):
+    """Library python-binance kadang cuma MENCATAT (log) error 'Read loop has been closed' dan tidak
+    mengirimnya ke callback. Handler ini menangkap log itu supaya watchdog tetap restart websocket."""
+    def emit(self, record):
+        global _ws_error_flag
+        try:
+            msg = record.getMessage()
+            if "Read loop has been closed" in msg or "reset the websocket connection" in msg:
+                if time.time() - _ws_last_restart >= WS_IGNORE_ERR_AFTER_RESTART:
+                    _ws_error_flag = True
+                _log_err("ws_error", RuntimeError(msg), cooldown=30)
+        except Exception:
+            pass
+
+logging.getLogger("binance").addHandler(_WSLogWatcher(level=logging.WARNING))
+
+def _start_all_sockets(syms):
+    twm.start_all_mark_price_socket(callback=_ws_guard(handle_mark_price), fast=MARK_PRICE_FAST)
+    twm.start_futures_multiplex_socket(callback=_ws_guard(handle_all_ticker), streams=["!ticker@arr"])
+
+    kline_streams = [f"{s.lower()}@kline_5m" for s in syms]
+    twm.start_futures_multiplex_socket(callback=_ws_guard(handle_kline_multiplex), streams=kline_streams)
+    twm.start_futures_multiplex_socket(callback=_ws_guard(handle_btc_aggtrade), streams=["btcusdt@aggtrade"])
+
+    for i in range(0, len(syms), DEPTH_SOCKET_CHUNK):
+        chunk = syms[i:i + DEPTH_SOCKET_CHUNK]
+        depth_streams = [f"{s.lower()}@depth10" for s in chunk]
+        twm.start_futures_multiplex_socket(callback=_ws_guard(handle_depth_multiplex), streams=depth_streams)
+        time.sleep(0.15)
+
+def restart_websockets(syms, reason=""):
+    global twm, _ws_error_flag, _ws_last_msg_ts, _ws_last_restart
+    with _ws_restart_lock:
+        _ws_last_restart = time.time()
+        print(f"\n  🔌 [WS RESTART] Websocket bermasalah ({reason}) — menyambung ulang semua stream...")
+        try:
+            twm.stop()
+        except Exception as e:
+            _log_err("ws_stop", e)
+        time.sleep(2.0)
+        twm = _create_twm()
+        twm.start()
+        _start_all_sockets(syms)
+        _ws_error_flag = False
+        _ws_last_msg_ts = time.time()
+        _ws_last_restart = time.time()
+
+    # isi ulang kline lewat REST supaya tidak ada candle bolong selama socket mati
+    for s in list(_kline_cache.keys()):
+        _bootstrap_klines(s, Client.KLINE_INTERVAL_5MINUTE, 100)
+    print("  ✅ [WS RESTART] Websocket tersambung ulang & kline di-sinkron ulang.")
+
+def t_ws_watchdog(syms):
+    global _ws_last_msg_ts
+    _ws_last_msg_ts = time.time()
+    while True:
+        time.sleep(WS_WATCHDOG_INTERVAL)
+        try:
+            now = time.time()
+            silent = now - _ws_last_msg_ts
+            stale = silent > WS_STALE_SEC
+            if (_ws_error_flag or stale) and (now - _ws_last_restart) >= WS_RESTART_COOLDOWN:
+                reason = "error 'Read loop has been closed'" if _ws_error_flag else f"tidak ada pesan {silent:.0f}s"
+                restart_websockets(syms, reason)
+        except Exception as e:
+            _log_err("ws_watchdog", e)
+
 def run_bot():
     acc_type_str = "BINANCE FUTURES DEMO (TESTNET)" if USE_DEMO_ACCOUNT else "BINANCE FUTURES REAL MAINNET"
     tp_u, sl_u = tp_sl_usdt()
@@ -1876,18 +1977,7 @@ def run_bot():
     syms = list(dict.fromkeys([s for s in SYMBOLS if s in valid]))
 
     twm.start()
-    twm.start_all_mark_price_socket(callback=handle_mark_price, fast=MARK_PRICE_FAST)
-    twm.start_futures_multiplex_socket(callback=handle_all_ticker, streams=["!ticker@arr"])
-
-    kline_streams = [f"{s.lower()}@kline_5m" for s in syms]
-    twm.start_futures_multiplex_socket(callback=handle_kline_multiplex, streams=kline_streams)
-    twm.start_futures_multiplex_socket(callback=handle_btc_aggtrade, streams=["btcusdt@aggtrade"])
-
-    for i in range(0, len(syms), DEPTH_SOCKET_CHUNK):
-        chunk = syms[i:i + DEPTH_SOCKET_CHUNK]
-        depth_streams = [f"{s.lower()}@depth10" for s in chunk]
-        twm.start_futures_multiplex_socket(callback=handle_depth_multiplex, streams=depth_streams)
-        time.sleep(0.15)
+    _start_all_sockets(syms)
 
     print("  ⏳ Memulai Instant Warm-Up: Sinkronisasi data awal WebSocket...")
     for s in syms[:BATCH_SIZE]:
@@ -1899,6 +1989,7 @@ def run_bot():
     threading.Thread(target=t_rescan, args=(syms,), daemon=True).start()
     threading.Thread(target=t_macro, daemon=True).start()
     threading.Thread(target=t_time_sync, daemon=True).start()   # FIX -1021
+    threading.Thread(target=t_ws_watchdog, args=(syms,), daemon=True).start()   # FIX WEBSOCKET PUTUS
 
     _rescan_q.put(1)
     
