@@ -203,6 +203,7 @@ MIN_ATR_PCT      = 0.003
 
 # Scanning & Concurrency
 SCAN_INTERVAL = 2.0
+STATUS_PRINT_INTERVAL = 60.0   # detik, status ringkas di log dicetak sekali tiap interval ini (anti-spam)
 MONITOR_INT   = 0.1
 BATCH_SIZE    = 15
 MAX_WORKERS   = 5
@@ -1994,23 +1995,33 @@ def run_bot():
     _rescan_q.put(1)
     
     cycle = 0
+    last_status_print = 0.0
     while True:
         cycle += 1
         slots = MAX_POSITIONS - len(live_positions)
-        mode_str = "INVERTED" if is_logic_inverted else "NORMAL"
-        forced_str = f" [{_inverted_forced_side} ONLY]" if _inverted_forced_side else ""
-        now_wita = datetime.now(tz=WITA_TZ).strftime("%H:%M:%S")
-        guard_status = f" | Guard:[{_last_failed_execution_side}]" if _last_failed_execution_side else ""
-        print(f"\n{'═'*68}")
-        print(f"  #{cycle} {now_wita} WITA | BTC_5M:{_macro['btc']} Mode:[{mode_str}{forced_str}]{guard_status} ActivePos:({len(live_positions)}/{MAX_POSITIONS}) PnL:{_stats['pnl']:+.4f}U | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
-        if _paper_phase:
-            print("  📝 PAPER WARM-UP AKTIF — 1 trade virtual (tanpa order & tanpa statistik), setelah selesai (profit/loss) entry berikutnya REAL")
 
+        # Cek weekly target & kill switch TETAP tiap siklus (ada efek samping), hanya CETAK-nya yang dibatasi.
         wk_target = weekly_target_check()
-        if wk_target[0]: print(f"  🎯 WEEKLY PAUSED: {wk_target[1]} — Menunggu Hari Senin untuk Reset OOT")
-        elif (k := ks_check())[0]: print(f"  🚨 KS:{k[1]} — resume {datetime.fromtimestamp(_ks['resume'], tz=WITA_TZ).strftime('%H:%M:%S')} WITA")
-        elif slots == 0: print(f"  ✅ Slots Full — Monitoring Posisi Terbuka")
-        else: print(f"  🔍 Slot Kosong — Scanning Signal ({'DEMO' if USE_DEMO_ACCOUNT else 'REAL'} | Mode: {mode_str}{forced_str})...")
+        k = (False, "")
+        if not wk_target[0]:
+            k = ks_check()
+
+        now_ts = time.time()
+        if now_ts - last_status_print >= STATUS_PRINT_INTERVAL:
+            last_status_print = now_ts
+            mode_str = "INVERTED" if is_logic_inverted else "NORMAL"
+            forced_str = f" [{_inverted_forced_side} ONLY]" if _inverted_forced_side else ""
+            now_wita = datetime.now(tz=WITA_TZ).strftime("%H:%M:%S")
+            guard_status = f" | Guard:[{_last_failed_execution_side}]" if _last_failed_execution_side else ""
+            print(f"\n{'═'*68}")
+            print(f"  #{cycle} {now_wita} WITA | BTC_5M:{_macro['btc']} Mode:[{mode_str}{forced_str}]{guard_status} ActivePos:({len(live_positions)}/{MAX_POSITIONS}) PnL:{_stats['pnl']:+.4f}U | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
+            if _paper_phase:
+                print("  📝 PAPER WARM-UP AKTIF — 1 trade virtual (tanpa order & tanpa statistik), setelah selesai (profit/loss) entry berikutnya REAL")
+
+            if wk_target[0]: print(f"  🎯 WEEKLY PAUSED: {wk_target[1]} — Menunggu Hari Senin untuk Reset OOT")
+            elif k[0]: print(f"  🚨 KS:{k[1]} — resume {datetime.fromtimestamp(_ks['resume'], tz=WITA_TZ).strftime('%H:%M:%S')} WITA")
+            elif slots == 0: print(f"  ✅ Slots Full — Monitoring Posisi Terbuka")
+            else: print(f"  🔍 Slot Kosong — Scanning Signal ({'DEMO' if USE_DEMO_ACCOUNT else 'REAL'} | Mode: {mode_str}{forced_str})...")
         if cycle % 30 == 0: print_full()
         time.sleep(SCAN_INTERVAL)
 
