@@ -1,6 +1,22 @@
 """
-Bot Scalping v23.9 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
+Bot Scalping v23.10 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
+REGIME FLIP EXIT (v23.10) — HANYA BERLAKU DI MODE NORMAL:
+- Posisi LONG di mode NORMAL + BTC_5M berubah jadi TRENDING_BEAR  -> LANGSUNG CUT (reason: REGIME_FLIP).
+  Posisi SHORT di mode NORMAL + BTC_5M berubah jadi TRENDING_BULL -> LANGSUNG CUT (reason: REGIME_FLIP).
+  * Kalau saat di-cut lagi PROFIT -> mode tetap NORMAL, bot langsung cari koin terbaik ke arah regime baru
+    (LONG cut karena bear -> cari SHORT | SHORT cut karena bull -> cari LONG). Preferensi arah ini hanya
+    dipakai selama BTC masih di regime tersebut dan hilang begitu ada entry baru.
+  * Kalau saat di-cut lagi MINUS -> mode otomatis pindah ke INVERTED (logika lama), arah eksekusi
+    dikunci searah regime baru (LONG loss -> SHORT | SHORT loss -> LONG).
+- Selama regime BELUM berlawanan (masih searah / RANGE / VOLATILE / EXHAUSTION) -> posisi di-HOLD,
+  termasuk saat sedang minus (tetap hanya kena TP / SL / TRAIL_SL / LOSS_TIMEOUT).
+- Mode INVERTED: TIDAK di-cut langsung saat regime berubah. Posisi jalan terus sampai TP / SL / TRAIL_SL /
+  LOSS_TIMEOUT (4 jam minus), KECUALI BTC berbalik melawan posisi (SHORT + BTC jadi TRENDING_BULL, LONG + BTC
+  jadi TRENDING_BEAR): timer 1 jam dihitung sejak saat regime berbalik, kalau terus minus -> cut (FLIP_TIMEOUT)
+  (v23.11, INVERTED_FLIP_TIMEOUT_ENABLED). Kalau BTC tetap searah posisi, batas tetap 4 jam.
+- Diatur lewat REGIME_FLIP_EXIT_ENABLED.
+
 FIX -1021 (v23.9.1):
 - SINKRONISASI WAKTU dengan server Binance (client.timestamp_offset): sync saat start, sync ulang
   tiap TIME_SYNC_INTERVAL detik, dan otomatis sync + retry kalau muncul error -1021
@@ -12,8 +28,8 @@ FIX WEBSOCKET PUTUS (v23.9.3):
   di-restart otomatis (twm baru) dan kline di-bootstrap ulang supaya tidak ada candle yang bolong.
 
 TRAILING BERTAHAP (v23.9.2):
-- Trailing stop sekarang 3 tahap (diatur lewat TRAIL_STEPS): harga capai 35% jarak ke TP -> SL naik ke +15%,
-  capai 60% -> SL naik ke +30%, capai 90% -> SL naik ke +50%. Exit di SL yang sudah digeser tetap dicatat sebagai TRAIL_SL.
+- Trailing stop sekarang 2 tahap (diatur lewat TRAIL_STEPS): harga capai 60% jarak ke TP -> SL naik ke +30%,
+  capai 90% -> SL naik ke +50%. Exit di SL yang sudah digeser tetap dicatat sebagai TRAIL_SL.
 
 UPDATES v23.9:
 - PAPER WARM-UP CUMA 1 TRADE: setelah 1 paper trade selesai, baik PROFIT maupun LOSS, fase paper
@@ -196,6 +212,27 @@ MAX_POSITIONS = 1
 # False = langsung real seperti biasa.
 PAPER_START_ENABLED = True
 
+# ── REGIME FLIP EXIT (v23.10) ──────────────────────────────────────────────
+# True = di mode NORMAL, posisi LONG langsung di-cut kalau BTC_5M berubah jadi TRENDING_BEAR,
+#        posisi SHORT langsung di-cut kalau BTC_5M berubah jadi TRENDING_BULL.
+#        Cut saat profit -> tetap NORMAL & cari koin ke arah regime baru.
+#        Cut saat minus  -> otomatis pindah ke INVERTED (searah regime baru).
+#        Regime belum berlawanan (searah / RANGE / dll) -> HOLD, meskipun minus.
+#        Mode INVERTED tidak di-cut langsung (lihat INVERTED_FLIP_TIMEOUT di bawah).
+# False = fitur dimatikan.
+REGIME_FLIP_EXIT_ENABLED = True
+
+# ── INVERTED FLIP TIMEOUT (v23.11) ─────────────────────────────────────────
+# Khusus mode INVERTED. Biasanya posisi minus ditahan sampai MAX_LOSS_HOLD_SECONDS (4 jam).
+# Tapi kalau BTC_5M berubah ke regime yang BERLAWANAN dengan posisi (SHORT + BTC jadi TRENDING_BULL,
+# LONG + BTC jadi TRENDING_BEAR), timer 1 jam dihitung mulai SAAT regime berubah itu:
+# kalau posisi terus minus selama INVERTED_FLIP_LOSS_SECONDS sejak flip -> cut (reason: FLIP_TIMEOUT).
+# Kalau regime kembali tidak berlawanan (searah/RANGE/dll) timer flip dibatalkan dan batas 4 jam berlaku lagi.
+# Kalau posisi kembali profit, timer minus ikut reset (mulai hitung lagi dari 0 saat minus lagi).
+# False = fitur dimatikan (INVERTED murni 4 jam).
+INVERTED_FLIP_TIMEOUT_ENABLED = True
+INVERTED_FLIP_LOSS_SECONDS    = 3600   # 1 jam
+
 # Strict Volume & Sideway Filters
 MIN_VOLUME_RATIO = 0.85
 MIN_ADX_TREND    = 20.0
@@ -245,10 +282,9 @@ MAX_LOSS_HOLD_SECONDS = 14400   # 4 jam
 # ── TRAILING STOP (v23.8) ──────────────────────────────────────────────────
 # v23.9.2: TRAILING BERTAHAP. Daftar (trigger, lock) dalam fraksi jarak entry -> TP.
 # Saat harga mencapai trigger, SL dipindah ke titik lock (profit terkunci). Tiap tahap hanya sekali per posisi.
-#   35% TP -> SL ke +15% | 60% TP -> SL ke +30% | 90% TP -> SL ke +50%
+#   60% TP -> SL ke +30% | 90% TP -> SL ke +50%
 # Mau tambah/hapus tahap? Cukup edit daftar ini (urutkan dari trigger terkecil, lock harus makin besar).
 TRAIL_STEPS = [
-    (0.35, 0.15),
     (0.60, 0.30),
     (0.90, 0.50),
 ]
@@ -290,9 +326,10 @@ BTC_PUMP_THRESHOLD   = 0.003
 BTC_WINDOW_SEC       = 8.0
 BTC_BREAKER_COOLDOWN = 120.0
 
-# Kill Switch (v23.8): 3 loss real beruntun -> ban 3 jam, lalu kembali ke PAPER dulu
+# Kill Switch (v23.8): loss real beruntun sebanyak CONSEC_MAX -> ban 3 jam, lalu kembali ke PAPER dulu
+# (sekarang 2 loss beruntun; sebelumnya 3)
 CONSEC_MAX   = 2
-CONSEC_PAUSE = 2 * 3600   
+CONSEC_PAUSE = 3 * 3600   # 3 jam
 
 LEARNING_WINDOW       = 200
 MIN_TRADES_FOR_WEIGHT = 20
@@ -839,6 +876,11 @@ is_logic_inverted = False
 _inverted_forced_side = None
 _last_failed_execution_side = None
 
+# v23.10: preferensi arah entry setelah REGIME_FLIP cut yang PROFIT di mode NORMAL.
+# LONG di-cut karena BTC jadi BEAR -> "SHORT" | SHORT di-cut karena BTC jadi BULL -> "LONG".
+# Hanya dipakai di mode NORMAL, hilang saat ada entry baru / BTC sudah tidak di regime tsb / kena ban kill switch.
+_regime_prefer_side = None
+
 # v23.6: True = bot masih di fase PAPER (entry virtual). v23.9: jadi False setelah 1 paper trade selesai (profit ATAU loss).
 _paper_phase = PAPER_START_ENABLED
 
@@ -1059,10 +1101,11 @@ def _reset_mode_after_pause():
     """v23.8: dipanggil saat ban kill switch dimulai. Kembalikan state ke awal:
     mode NORMAL, lock arah dilepas, dan fase PAPER diaktifkan lagi (kalau PAPER_START_ENABLED).
     Jadi setelah ban selesai, bot paper 1 trade dulu (v23.9), lalu real."""
-    global is_logic_inverted, _inverted_forced_side, _last_failed_execution_side, _paper_phase
+    global is_logic_inverted, _inverted_forced_side, _last_failed_execution_side, _paper_phase, _regime_prefer_side
     is_logic_inverted = False
     _inverted_forced_side = None
     _last_failed_execution_side = None
+    _regime_prefer_side = None
     _paper_phase = PAPER_START_ENABLED
 
 def ks_check():
@@ -1166,6 +1209,7 @@ def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, exec
         "loss_since": None,
         "trailed": False,       # v23.8: True setelah trailing stop aktif
         "trail_stage": 0,       # v23.9.2: jumlah tahap trailing yang sudah aktif
+        "btc_regime_entry": _btc_macro.get("regime", "UNKNOWN"),   # v23.10: regime BTC saat entry
         "paper": True,
     }
 
@@ -1251,7 +1295,7 @@ def _paper_close(sym, pos, reason, price=None):
     _rescan_q.put(1)
 
 def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_profile):
-    global is_logic_inverted, _inverted_forced_side
+    global is_logic_inverted, _inverted_forced_side, _regime_prefer_side
 
     is_paused, _ = weekly_target_check()
     if is_paused:
@@ -1274,6 +1318,7 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
             return
         live_positions[sym] = {"_r": True}
         paper_now = _paper_phase   # v23.6: snapshot fase saat slot di-reserve
+        _regime_prefer_side = None  # v23.10: entry baru -> preferensi arah dari REGIME_FLIP dipakai/dibuang
 
     # v23.6: fase PAPER -> posisi virtual, tidak ada order ke Binance
     if paper_now:
@@ -1354,6 +1399,7 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         "loss_since": None,   # v23.4: timestamp mulai minus terus-menerus (None = sedang tidak minus)
         "trailed": False,     # v23.8: True setelah trailing stop aktif
         "trail_stage": 0,     # v23.9.2: jumlah tahap trailing yang sudah aktif
+        "btc_regime_entry": _btc_macro.get("regime", "UNKNOWN"),   # v23.10: regime BTC saat entry
     }
 
     with _lock:
@@ -1518,8 +1564,9 @@ def live_close(sym, reason, price=None):
 
     if reason == "SL": _stats["hard_sl"] += 1
     elif reason == "TP": _stats["tp_exit"] += 1
-    elif reason == "LOSS_TIMEOUT": _stats["time_limit_exit"] += 1
+    elif reason in ("LOSS_TIMEOUT", "FLIP_TIMEOUT"): _stats["time_limit_exit"] += 1
     elif reason == "TRAIL_SL": _stats["trail_exit"] += 1
+    elif reason == "REGIME_FLIP": _stats["regime_block"] += 1   # v23.10: counter exit karena BTC regime berbalik
 
     trade_log.append({
         "sym": sym, "side": side, "entry": round(entry, 7),
@@ -1542,6 +1589,9 @@ def monitor_positions():
     # Kalau posisi kembali profit, timer minus di-reset.
     # v23.8: + TRAILING STOP (sekali geser). Saat harga mencapai TRAIL_TRIGGER_PCT dari jarak entry -> TP,
     # SL dipindah ke TRAIL_LOCK_PCT dari jarak entry -> TP. PROFIT TIME LIMIT dihapus.
+    # v23.10: + REGIME FLIP EXIT (hanya mode NORMAL). LONG + BTC jadi TRENDING_BEAR / SHORT + BTC jadi
+    # TRENDING_BULL -> cut. Profit -> tetap NORMAL & cari arah regime baru. Minus -> otomatis INVERTED.
+    global _regime_prefer_side
     for sym in list(live_positions.keys()):
         pos = live_positions.get(sym)
         if pos is None or pos.get("_r") or pos.get("_closing"): continue
@@ -1559,6 +1609,28 @@ def monitor_positions():
         elif side == "SHORT":
             if px <= tp_px: live_close(sym, "TP", tp_px); continue
             if px >= sl_px: live_close(sym, sl_reason, sl_px); continue
+
+        # ── REGIME FLIP EXIT (v23.10) ──────────────────────────────────
+        # Hanya mode NORMAL (posisi PAPER dianggap NORMAL). Mode INVERTED: abaikan, jalan terus sampai TP/SL/LOSS_TIMEOUT.
+        # Cut hanya kalau BTC BERUBAH ke regime yang berlawanan dengan arah posisi (bukan yang sudah berlawanan sejak entry).
+        # Regime lain (searah / RANGE / VOLATILE / EXHAUSTION) -> HOLD, meskipun posisi sedang minus.
+        if REGIME_FLIP_EXIT_ENABLED and pos.get("mode") != "INVERTED":
+            btc_reg_now = _btc_macro.get("regime", "UNKNOWN")
+            opp_reg = MarketRegime.REGIME_TRENDING_BEAR if side == "LONG" else MarketRegime.REGIME_TRENDING_BULL
+            if btc_reg_now == opp_reg and pos.get("btc_regime_entry") != opp_reg:
+                q_pos = pos["qty"]
+                gross_est = (px - entry) * q_pos if side == "LONG" else (entry - px) * q_pos
+                net_est = gross_est - (entry * q_pos + px * q_pos) * FEE_RATE
+                new_side = "SHORT" if side == "LONG" else "LONG"
+                if net_est >= 0:
+                    # lagi profit -> tetap NORMAL, cari koin terbaik ke arah regime baru
+                    _regime_prefer_side = new_side
+                    print(f"  🔀 [REGIME FLIP] BTC_5M {pos.get('btc_regime_entry')} -> {btc_reg_now} | {sym} {side} lagi PROFIT (~{net_est:+.4f}U) — CUT & cari {new_side} (mode tetap NORMAL).")
+                else:
+                    # lagi minus -> setelah cut mode otomatis pindah ke INVERTED (arah terkunci = new_side)
+                    print(f"  🔀 [REGIME FLIP] BTC_5M {pos.get('btc_regime_entry')} -> {btc_reg_now} | {sym} {side} lagi MINUS (~{net_est:+.4f}U) — CUT & pindah INVERTED ({new_side}).")
+                live_close(sym, "REGIME_FLIP", px)
+                continue
 
         # ── TRAILING STOP (v23.8): sekali saja, saat harga sampai 60% jarak ke TP ──
         # v23.9.2: BERTAHAP (lihat TRAIL_STEPS). Tiap tahap aktif sekali; kalau harga loncat melewati
@@ -1579,11 +1651,35 @@ def monitor_positions():
         in_loss = (px < entry) if side == "LONG" else (px > entry)
         now = time.time()
 
+        # ── INVERTED FLIP TIMER (v23.11) ───────────────────────────────
+        # Hanya mode INVERTED. Catat kapan BTC mulai berlawanan dengan arah posisi.
+        # Regime yang sudah berlawanan sejak entry baru "aktif" setelah sempat tidak berlawanan (flip_armed).
+        if INVERTED_FLIP_TIMEOUT_ENABLED and pos.get("mode") == "INVERTED":
+            opp_reg_inv = MarketRegime.REGIME_TRENDING_BEAR if side == "LONG" else MarketRegime.REGIME_TRENDING_BULL
+            btc_reg_inv = _btc_macro.get("regime", "UNKNOWN")
+            if "flip_armed" not in pos:
+                pos["flip_armed"] = pos.get("btc_regime_entry") != opp_reg_inv
+            if btc_reg_inv == opp_reg_inv:
+                if pos["flip_armed"] and pos.get("flip_since") is None:
+                    pos["flip_since"] = now
+                    print(f"  ⏱️ [INVERTED FLIP] BTC_5M {pos.get('btc_regime_entry')} -> {btc_reg_inv} | {sym} {side} — timer {INVERTED_FLIP_LOSS_SECONDS/60:.0f} menit mulai dihitung (kalau terus minus).")
+            else:
+                if pos.get("flip_since") is not None:
+                    print(f"  ⏱️ [INVERTED FLIP] BTC_5M kembali {btc_reg_inv} | {sym} {side} — timer flip dibatalkan, batas minus kembali {MAX_LOSS_HOLD_SECONDS/3600:.0f} jam.")
+                pos["flip_since"] = None
+                pos["flip_armed"] = True
+
         if in_loss:
             if pos.get("loss_since") is None:
                 pos["loss_since"] = now          # mulai hitung durasi minus
             elif now - pos["loss_since"] >= MAX_LOSS_HOLD_SECONDS:
                 live_close(sym, "LOSS_TIMEOUT", px)
+                continue
+
+            # v23.11: minus terus-menerus selama INVERTED_FLIP_LOSS_SECONDS, dihitung sejak regime berbalik
+            fs = pos.get("flip_since")
+            if fs is not None and now - max(pos["loss_since"], fs) >= INVERTED_FLIP_LOSS_SECONDS:
+                live_close(sym, "FLIP_TIMEOUT", px)
                 continue
         else:
             pos["loss_since"] = None             # kembali profit -> timer minus di-reset
@@ -1591,6 +1687,20 @@ def monitor_positions():
 # ═══════════════════════════════════════════════════════════════════════════
 #  SCANNER THREAD & STRICT FILTERS
 # ═══════════════════════════════════════════════════════════════════════════
+
+def _regime_prefer_allows(direction: str) -> bool:
+    """v23.10: setelah REGIME_FLIP cut yang PROFIT di mode NORMAL, hanya terima sinyal searah regime baru
+    (LONG cut karena bear -> hanya SHORT | SHORT cut karena bull -> hanya LONG).
+    Preferensi otomatis dibuang kalau mode INVERTED atau BTC sudah tidak di regime tersebut."""
+    global _regime_prefer_side
+    pref = _regime_prefer_side
+    if pref is None or is_logic_inverted:
+        return True
+    want_reg = MarketRegime.REGIME_TRENDING_BEAR if pref == "SHORT" else MarketRegime.REGIME_TRENDING_BULL
+    if _btc_macro.get("regime", "UNKNOWN") != want_reg:
+        _regime_prefer_side = None
+        return True
+    return direction == pref
 
 def scan_one(sym):
     try:
@@ -1617,6 +1727,10 @@ def scan_one(sym):
 
         orig_direction, score, sigs, _, regime, bias = scorer.get_signal(df_ta, sym)
         if orig_direction is None or orig_direction not in ("LONG", "SHORT"):
+            return None
+
+        # v23.10: preferensi arah setelah REGIME_FLIP cut profit (mode NORMAL)
+        if not _regime_prefer_allows(orig_direction):
             return None
 
         # FIX DEADLOCK INVERTED: saat INVERTED arah eksekusi sudah dikunci (_inverted_forced_side),
@@ -1684,8 +1798,8 @@ def print_inline():
     forced_str = f"({_inverted_forced_side})" if _inverted_forced_side else ""
     failed_str = f"| SameSideLock:{_last_failed_execution_side}" if _last_failed_execution_side else ""
     acc_mode = "DEMO TESTNET" if USE_DEMO_ACCOUNT else "REAL MAINNET"
-    print(f"        ┌ [API ENGINE v23.9 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
-    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} TrailSL:{_stats['trail_exit']} LossTO:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
+    print(f"        ┌ [API ENGINE v23.10 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
+    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} TrailSL:{_stats['trail_exit']} LossTO:{_stats['time_limit_exit']} RegFlip:{_stats['regime_block']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
 
 def print_full():
     n = _stats["wins"] + _stats["losses"]
@@ -1704,7 +1818,7 @@ def print_full():
     print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m | Trail:{TRAIL_STR}")
     print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U | ATL PnL (Minus Terbesar):{_stats['atl_pnl']:+.5f}U")
     print(f"    🏆 Best Win:{_stats['best']:+.5f}U | 💥 Worst Loss:{_stats['worst']:+.5f}U")
-    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | TrailSL:{_stats['trail_exit']} | LossTimeout:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
+    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | TrailSL:{_stats['trail_exit']} | LossTimeout:{_stats['time_limit_exit']} | RegimeFlip:{_stats['regime_block']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
 
     if trade_log:
         print(f"    {'─'*68}\n    📋 Last 5 Trades (Makassar / WITA Timezone):")
@@ -1951,7 +2065,7 @@ def run_bot():
     acc_type_str = "BINANCE FUTURES DEMO (TESTNET)" if USE_DEMO_ACCOUNT else "BINANCE FUTURES REAL MAINNET"
     tp_u, sl_u = tp_sl_usdt()
     print("╔════════════════════════════════════════════════════════════════════╗")
-    print(f"║  💎 BOT SCALPING v23.9 — LIVE BINANCE API EXECUTION ENGINE         ║")
+    print(f"║  💎 BOT SCALPING v23.10 — LIVE BINANCE API EXECUTION ENGINE        ║")
     print(f"║  MODE AKUN: {acc_type_str:<51} ║")
     print("║  1. Mode Awal: NORMAL (Arah Bebas Sesuai Sinyal Indikator)         ║")
     print("║  2. Strict Filter: Volume Ratio >= 0.85 & ADX >= 20 (Anti-Sideway) ║")
@@ -1964,6 +2078,8 @@ def run_bot():
     print(f"║{line8:<68}║")
     line9 = f"  9. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu paper lagi"
     print(f"║{line9:<68}║")
+    line10 = f" 10. Regime Flip Exit (NORMAL): {'AKTIF' if REGIME_FLIP_EXIT_ENABLED else 'NONAKTIF'} (BTC berbalik -> cut)"
+    print(f"║{line10:<68}║")
     print("╚════════════════════════════════════════════════════════════════════╝")
     
     # FIX -1021: sinkronkan jam dulu sebelum request signed apa pun
@@ -2017,6 +2133,8 @@ def run_bot():
             print(f"  #{cycle} {now_wita} WITA | BTC_5M:{_macro['btc']} Mode:[{mode_str}{forced_str}]{guard_status} ActivePos:({len(live_positions)}/{MAX_POSITIONS}) PnL:{_stats['pnl']:+.4f}U | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
             if _paper_phase:
                 print("  📝 PAPER WARM-UP AKTIF — 1 trade virtual (tanpa order & tanpa statistik), setelah selesai (profit/loss) entry berikutnya REAL")
+            if _regime_prefer_side and not is_logic_inverted:
+                print(f"  🔀 REGIME FLIP — mencari entry {_regime_prefer_side} sesuai arah BTC_5M terbaru (mode NORMAL)")
 
             if wk_target[0]: print(f"  🎯 WEEKLY PAUSED: {wk_target[1]} — Menunggu Hari Senin untuk Reset OOT")
             elif k[0]: print(f"  🚨 KS:{k[1]} — resume {datetime.fromtimestamp(_ks['resume'], tz=WITA_TZ).strftime('%H:%M:%S')} WITA")
